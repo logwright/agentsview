@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,7 +13,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
+	"go.kenn.io/agentsview/internal/testjsonl"
 )
 
 type hookedProviderFactory struct {
@@ -262,11 +265,12 @@ func TestHandoffDrainedWindsurfChangeRefreshesCache(t *testing.T) {
 }
 
 func TestLiveSyncYieldsToLiveRequests(t *testing.T) {
-	t.Run("sync-all", liveSyncDuringSyncAll)
+	t.Run("sync-all", func(t *testing.T) { liveSyncDuringSyncAll(t, false) })
+	t.Run("scoped-upgrade", func(t *testing.T) { liveSyncDuringSyncAll(t, true) })
 	t.Run("changed-path-plan", liveSyncDuringChangedPathPlan)
 }
 
-func liveSyncDuringSyncAll(t *testing.T) {
+func liveSyncDuringSyncAll(t *testing.T, scopedUpgrade bool) {
 	archive := openTestDB(t)
 	root := t.TempDir()
 	writeGroupedClaudeFixture(t, root, "live")
@@ -295,11 +299,21 @@ func liveSyncDuringSyncAll(t *testing.T) {
 	for _, id := range []string{"old-a", "old-b", "old-c"} {
 		writeGroupedClaudeFixture(t, root, id)
 	}
+	if scopedUpgrade {
+		require.NoError(t, archive.Update(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), `INSERT OR REPLACE INTO stats(key, value) VALUES ('scoped_upgrade_pending', ?)`, db.CurrentDataVersion())
+			return err
+		}))
+	}
 	passDone := make(chan SyncStats, 1)
 	go func() { passDone <- engine.SyncAll(t.Context(), nil) }()
 	requireReceiveWithin(t, started, 10*time.Second)
 	requireReceiveWithin(t, started, 10*time.Second)
 	armed.Store(true)
+	content := testjsonl.NewSessionBuilder().
+		AddClaudeUser("2024-01-01T00:00:00Z", "grouped fixture").
+		AddClaudeUser("2024-01-01T00:00:01Z", "new live message").String()
+	require.NoError(t, os.WriteFile(livePath, []byte(content), 0o644))
 	live := make(chan error, 1)
 	go func() { live <- engine.SyncPathsContext(t.Context(), []string{livePath}) }()
 	require.Eventually(t, func() bool { return engine.syncMu.liveWaiting() }, 10*time.Second, time.Millisecond)
@@ -308,6 +322,9 @@ func liveSyncDuringSyncAll(t *testing.T) {
 	assert.Equal(t, "live.jsonl", filepath.Base(requireReceiveWithin(t, started, 10*time.Second)))
 	releaseLater()
 	assert.Zero(t, requireReceiveWithin(t, passDone, 10*time.Second).Failed)
+	var countMessages int
+	require.NoError(t, archive.Reader().QueryRowContext(t.Context(), `SELECT COUNT(*) FROM messages WHERE content = 'new live message'`).Scan(&countMessages))
+	require.Equal(t, 1, countMessages)
 }
 
 func liveSyncDuringChangedPathPlan(t *testing.T) {
